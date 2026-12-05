@@ -1,6 +1,6 @@
 import { createHash, sign, verify } from 'node:crypto';
 import {
-  check, fields, fixedBase64, hostname, id, integer, inZone, ipv4, items,
+  addressSet, check, digest, fields, fixedBase64, hostname, id, integer, inZone, items,
   MAX_SERIAL, sortedUnique, timestamp,
 } from './shape.js';
 
@@ -29,9 +29,7 @@ function record(raw) {
   const startsAt = timestamp(raw.startsAt, 'record startsAt');
   const endsAt = timestamp(raw.endsAt, 'record endsAt');
   check(endsAt > startsAt, 'invalid_window', 'Record window must be positive');
-  const addresses = sortedUnique(items(raw.addresses, 24, 'addresses').map(ipv4),
-    (address) => address, 'addresses');
-  check(addresses.length > 0, 'empty_addresses', 'An address record requires IPv4 addresses');
+  const addresses = addressSet(raw.addresses, 'addresses');
   return {
     name: hostname(raw.name, 'record name'), profile: id(raw.profile, 'record profile'),
     ttl: integer(raw.ttl, 1, 300, 'record ttl'), addresses, startsAt, endsAt,
@@ -91,4 +89,80 @@ export function verifyPolicy(raw, key, station) {
 export function keyFingerprint(key) {
   keyType(key, 'public');
   return hash(key.export({ format: 'der', type: 'spki' }));
+}
+
+const LEASE_DOMAIN = 'exhibit-station.lease.v1';
+const MAX_SUSPENSIONS = 256;
+
+export function suspension(raw) {
+  fields(raw, ['profile', 'service', 'name', 'addresses', 'expectedTtl'], 'suspension');
+  return {
+    profile: id(raw.profile, 'suspension profile'),
+    service: id(raw.service, 'suspension service'),
+    name: hostname(raw.name, 'suspension name'),
+    addresses: addressSet(raw.addresses, 'suspension addresses'),
+    expectedTtl: integer(raw.expectedTtl, 1, 300, 'suspension expectedTtl'),
+  };
+}
+
+export function normalLease(raw) {
+  fields(raw, ['version', 'station', 'serial', 'baseSerial', 'baseDigest', 'issuedAt',
+    'suspends', 'replacement'], 'lease');
+  check(raw.version === 1, 'invalid_version', 'Expected emergency lease format 1');
+  const serial = integer(raw.serial, 1, MAX_SERIAL, 'lease serial');
+  const baseSerial = integer(raw.baseSerial, 1, MAX_SERIAL, 'baseSerial');
+  const suspends = sortedUnique(items(raw.suspends, MAX_SUSPENSIONS, 'suspends').map(suspension),
+    (entry) => entry.profile + '/' + entry.name, 'suspends');
+  check(suspends.length > 0, 'empty_suspensions', 'An emergency lease must suspend something');
+  const replacement = raw.replacement === null ? null : (
+    fields(raw.replacement, ['profile', 'name', 'addresses', 'ttl', 'startsAt', 'endsAt'],
+      'lease replacement'), {
+      profile: id(raw.replacement.profile, 'replacement profile'),
+      name: hostname(raw.replacement.name, 'replacement name'),
+      addresses: addressSet(raw.replacement.addresses, 'replacement addresses'),
+      ttl: integer(raw.replacement.ttl, 1, 300, 'replacement ttl'),
+      startsAt: timestamp(raw.replacement.startsAt, 'replacement startsAt'),
+      endsAt: timestamp(raw.replacement.endsAt, 'replacement endsAt'),
+    });
+  if (replacement !== null) {
+    check(replacement.endsAt > replacement.startsAt, 'invalid_window',
+      'Replacement window must be positive');
+  }
+  const issuedAt = timestamp(raw.issuedAt, 'issuedAt');
+  return {
+    version: 1,
+    station: id(raw.station, 'lease station'),
+    serial,
+    baseSerial,
+    baseDigest: digest(raw.baseDigest, 'baseDigest'),
+    issuedAt,
+    suspends,
+    replacement: replacement && {
+      ...replacement,
+      startsAt: Math.max(issuedAt, replacement.startsAt),
+    },
+  };
+}
+
+export function signLease(raw, key) {
+  const body = normalLease(raw);
+  return { document: body, signature: sign(null, sealBytes(body), key).toString('base64') };
+}
+
+export function verifyLease(raw, key, station) {
+  fields(raw, ['document', 'signature'], 'signed emergency lease');
+  const document = normalLease(raw.document);
+  check(document.station === station, 'wrong_station', 'Emergency lease belongs to another station');
+  const signature = fixedBase64(raw.signature, 64, 'signature');
+  const bytes = sealBytes(document);
+  check(verify(null, bytes, key, signature), 'bad_signature', 'Emergency lease signature failed verification');
+  return { document, signature: raw.signature, digest: hash(bytes) };
+}
+
+function sealBytes(document) {
+  return Buffer.from(JSON.stringify([LEASE_DOMAIN, document]));
+}
+
+export function leaseDigest(document) {
+  return hash(sealBytes(document));
 }

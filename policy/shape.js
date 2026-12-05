@@ -74,6 +74,19 @@ export function ipv4(value) {
   return value;
 }
 
+export function addressSet(value, place) {
+  const addresses = sortedUnique(items(value, 24, 'addresses').map(ipv4),
+    (address) => address, place);
+  check(addresses.length > 0, 'empty_addresses', `${place} needs at least one IPv4 address`);
+  return addresses;
+}
+
+export function digest(value, place = 'digest') {
+  check(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value),
+    'invalid_digest', `${place} must be a SHA-256 hex digest`);
+  return value;
+}
+
 export function fixedBase64(value, size, place) {
   check(typeof value === 'string' && value.length === 4 * Math.ceil(size / 3),
     'invalid_encoding', `${place} must use canonical base64`);

@@ -3,8 +3,9 @@ import { openSync, closeSync, fstatSync, readSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { ask } from '../dns/client.js';
 import { launchProfiles } from '../dns/transport.js';
-import { signPolicy } from '../policy/document.js';
+import { signLease, signPolicy } from '../policy/document.js';
 import { check, id, MAX_SERIAL, MAX_MILLIS, textNumber } from '../policy/shape.js';
+import { openManagedTerminal } from '../station/managed.js';
 import { createStation } from '../station/service.js';
 
 const string = { type: 'string' };
@@ -113,6 +114,18 @@ const tasks = {
       return result;
     },
   },
+  'notice-draft': {
+    options: { 'base-serial': string, serial: string, input: string }, mandatory: ['base-serial', 'serial', 'input'],
+    run: (station, args) => station.notice.draft({
+      ...jsonFile(args.input), baseSerial: serial(args['base-serial']), serial: serial(args.serial),
+    }),
+  },
+  'notice-publish': {
+    options: { input: string }, mandatory: ['input'],
+    run: (station, args) => station.notice.publish(jsonFile(args.input)),
+  },
+  'notice-list': { options: {}, mandatory: [], run: (station) => station.notice.list() },
+  'notice-current': { options: {}, mandatory: [], run: (station) => station.notice.current() },
 };
 
 function admin(command, args) {
@@ -179,20 +192,76 @@ async function query(args) {
 }
 
 function sign(args) {
-  const values = flags(args, { input: string, 'private-key': string }, ['input', 'private-key']);
-  output(signPolicy(jsonFile(values.input), createPrivateKey(readBounded(values['private-key'], 8192))));
+  const values = flags(args, { input: string, 'private-key': string, kind: string },
+    ['input', 'private-key']);
+  const key = createPrivateKey(readBounded(values['private-key'], 8192));
+  const input = jsonFile(values.input);
+  if (values.kind === 'notice') {
+    // `notice-draft` emits `{ document, digest }`; accept either that wrapper
+    // or a bare signed-body for hand-written emergency notices.
+    output(signLease(input.document ?? input, key));
+  } else {
+    output(signPolicy(input, key));
+  }
 }
+
+const terminalOptions = {
+  'terminal-database': string, terminal: string, station: string, 'public-key': string,
+};
+function terminalFor(values) {
+  check(values['terminal-database'], 'missing_argument', 'Provide --terminal-database');
+  return openManagedTerminal({
+    database: values['terminal-database'], name: values.terminal ?? 'terminal',
+    station: values.station,
+    key: createPublicKey(readBounded(values['public-key'], 8192)),
+  });
+}
+
+function withTerminal(args, action) {
+  const values = flags(args, { ...terminalOptions, input: string, profile: string,
+    name: string, revision: string, id: string, at: string },
+  ['terminal-database', 'terminal', 'station', 'public-key']);
+  const terminal = terminalFor(values);
+  if (values.at !== undefined) {
+    terminal.setClock(time(values.at, 'at'));
+  }
+  try {
+    output(action(terminal, values));
+  } finally {
+    terminal.close();
+  }
+}
+
+const terminalTasks = {
+  'terminal-observe': (terminal, args) => terminal.remember({ ...jsonFile(args.input) }),
+  'terminal-use': (terminal, args) => terminal.checkUse({
+    station: args.station, revision: serial(args.revision), profile: id(args.profile, 'profile'),
+    name: args.name.toLowerCase(), id: args.id === undefined ? undefined
+      : integer(args.id, 1, Number.MAX_SAFE_INTEGER, 'id'),
+  }),
+  'terminal-notice': (terminal, args) => terminal.acceptNotice(jsonFile(args.input)),
+  'terminal-basis': (terminal, args) => terminal.basis({
+    station: args.station, revision: serial(args.revision), profile: id(args.profile, 'profile'),
+    name: args.name.toLowerCase(), id: args.id === undefined ? undefined
+      : integer(args.id, 1, Number.MAX_SAFE_INTEGER, 'id'),
+  }),
+  'terminal-cache': (terminal) => terminal.cached(),
+  'terminal-notices': (terminal) => terminal.received(),
+  'terminal-uses': (terminal) => terminal.uses(),
+};
 
 try {
   const [command, ...args] = process.argv.slice(2);
   if (!command || command === '--help') {
-    process.stdout.write('展区 DNS 解析台: serve | sign | query | stage | activate | withdraw | status | changes | counters | preview | revision | explain | audit\n');
+    process.stdout.write('展区 DNS 解析台: serve | sign | query | stage | activate | withdraw | status | changes | counters | preview | revision | explain | audit | notice-draft | notice-publish | notice-list | notice-current | terminal-observe | terminal-use | terminal-notice | terminal-basis | terminal-cache | terminal-notices | terminal-uses\n');
   } else if (command === 'serve') {
     await serve(args);
   } else if (command === 'query') {
     await query(args);
   } else if (command === 'sign') {
     sign(args);
+  } else if (Object.hasOwn(terminalTasks, command)) {
+    withTerminal(args, terminalTasks[command]);
   } else if (Object.hasOwn(tasks, command)) {
     admin(command, args);
   } else {

@@ -12,8 +12,12 @@ function stored(q, serial, station, key) {
   }
   const raw = revision(q, serial);
   check(raw, 'revision_missing', 'Registered revision is missing');
-  const verified = verifyPolicy(JSON.parse(raw.signed), key, station);
-  check(verified.digest === raw.digest && verified.document.serial === serial,
+  return verifyRevision(raw, { name: station, key });
+}
+
+export function verifyRevision(row, identity) {
+  const verified = verifyPolicy(JSON.parse(row.signed), identity.key, identity.name);
+  check(verified.digest === row.digest && verified.document.serial === row.serial,
     'revision_integrity', 'Stored policy differs from its pinned digest');
   return verified;
 }

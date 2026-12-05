@@ -2,7 +2,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { signPolicy } from '../policy/document.js';
+import { signLease, signPolicy } from '../policy/document.js';
 import { createStation } from '../station/service.js';
 
 export const START = 1_798_000_020_000;
@@ -53,5 +53,20 @@ export function lab(t, { started = true } = {}) {
       station = createStation(settings);
       return station;
     },
+    notice(...args) {
+      return signLease(...args, keys.privateKey);
+    },
+  };
+}
+
+export function lease(serial, options = {}) {
+  return {
+    version: 1, station: NAME, serial, baseSerial: options.baseSerial ?? 1,
+    baseDigest: options.baseDigest,
+    issuedAt: options.issuedAt ?? START,
+    suspends: options.suspends ?? [{
+      profile: VISITOR, service: 'schedule', name: BOARD, addresses: ['192.0.2.10'], expectedTtl: 90,
+    }],
+    replacement: options.replacement ?? null,
   };
 }

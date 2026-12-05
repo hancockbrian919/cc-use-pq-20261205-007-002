@@ -56,3 +56,43 @@ node ops/cli.js query --port 8053 --name schedule.public.event.test
 - 业务判断依赖解析台的可信本机时间。运行期间或相对上一次持久策略变化发现时间回拨时，会返回服务不可用。没有观察到的回拨无法从离线数据库独立推定。
 
 DNS 查询使用 IN 类，支持 A 地址记录。授权范围内不存在当前记录时返回 NXDOMAIN。记录存在而类型不适用时返回空成功。越界或分区未启用时返回 REFUSED。没有有效策略时返回 SERVFAIL。UDP 使用 512 字节预算或合法 EDNS 预算，最大 1232 字节，超出时保留完整问题并设置截断位，客户端可通过 TCP 取得完整地址集。`query` 默认自动重试，也可用 `--transport` 指定传输。
+
+## 紧急停用与受管导航终端缓存
+
+紧急停用是一项与策略生命周期分开的持久事实，不是新的版本，也不是 `withdraw`。它只点名已发出的某个版本、某个分区、某个服务，以及该版本实际发布过的地址；它不会关闭整个分区或解析台，普通 DNS 客户仍按原协议查询未受影响的名称。
+
+### 停用通知
+
+签名对象 `version` 为 1，字段为 `station`、`serial`（通知自己的序号，与策略序号无关）、`baseSerial` 和 `baseDigest`（被停用的已发出版本及其摘要）、`issuedAt`、`suspends` 与 `replacement`。`suspends` 每项含 `profile`、`service`、`name`、`addresses` 和 `expectedTtl`，指名哪些地址不再可用于该服务；`addresses` 必须是被停用版本真实发布过的地址，否则拒绝。`replacement` 可为 `null`，或给出同一名称在签名窗口内 `startsAt`/`endsAt` 生效的替代地址；替代地址不会自动让旧缓存重新可用。`signLease` 使用同一把 Ed25519 签发密钥，域为 `exhibit-station.lease.v1`，与策略签名域分开。
+
+```sh
+# 解析台按已发出版本起草，值班员在管理端签名，再发布
+node ops/cli.js notice-draft --database gallery.sqlite --station gallery \
+  --public-key signer-public.pem --base-serial 1 --serial 700 --input notice-body.json > draft.json
+node ops/cli.js sign --kind notice --input draft.json --private-key signer-private.pem > notice.json
+node ops/cli.js notice-publish --database gallery.sqlite --station gallery \
+  --public-key signer-public.pem --input notice.json
+node ops/cli.js notice-list ...       # 已接收通知及其完整性
+node ops/cli.js notice-current ...    # 当前生效的通知及其确切范围
+```
+
+`notice-publish` 校验签名、解析台名、`baseSerial`/`baseDigest` 与被停用版本一致、`issuedAt` 落在该版本有效窗口内且不晚于本机时间，并校验每个被点名地址确实出现在该版本中。重复上传同一通知返回原答复；同序号换内容失败。通知持久保存在独立表，不与 `changes` 生命周期混同，`audit` 因此不把它当作撤场。解析台一旦持有通知就不再重新发布被停用地址；同一名称的其它地址、其它分区和其它服务照常回答。`explain` 把**原解析**（`selection`）与**随后可用性**（`emergency` 及实际 `response`）分开给出。
+
+### 受管导航终端
+
+受管终端使用独立的本机数据库，只保存它实际观察到的回答与收到的签名通知；它不是权威，也不代表普通 DNS 客户。每条观察记录解析台名、版本、分区、名称、观察时刻、地址集合和 TTL。
+
+```sh
+node ops/cli.js terminal-observe --terminal-database nav.sqlite --terminal navigator \
+  --station gallery --public-key signer-public.pem --input observation.json
+node ops/cli.js terminal-use --terminal-database nav.sqlite --terminal navigator \
+  --station gallery --public-key signer-public.pem --revision 1 --profile visitor --name schedule.public.event.test
+node ops/cli.js terminal-notice --terminal-database nav.sqlite --terminal navigator \
+  --station gallery --public-key signer-public.pem --input notice.json
+node ops/cli.js terminal-basis ...    # 该缓存当前依赖的观察、通知和判定
+node ops/cli.js terminal-cache ...    # 缓存条目及其是否已被通知撤回
+```
+
+终端每次真正使用地址前调用 `terminal-use` 重新核对自己持有的依据：观察的 TTL 窗口、被停用版本及其之后收到的通知、以及本机时钟不得低于已持久记录的时刻。已获知停用后，该地址即使再次被观察到、重启或把本地时钟拨回，也不会重新进入可用状态；通知只覆盖其点名的版本与地址，不会让终端推断别的分区也已退出，也不会把其它缓存服务一并停用。未被停用版本覆盖的新版本或不同地址，作为新的观察单独判定。
+
+`npm run emergency` 用合成时间与真实 DNS 查询演示：在线观察、管理链路中断期间收到通知、重连后核对确切范围、旧缓存状态与后来获准的替代地址分开尝试，以及无关服务在原 TTL 内仍可用。

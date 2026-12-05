@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { check } from '../policy/shape.js';
 
-const SCHEMA = `
+const BASE = `
 CREATE TABLE IF NOT EXISTS station (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   name TEXT NOT NULL,
@@ -36,6 +36,20 @@ CREATE TABLE IF NOT EXISTS metrics (
 ) STRICT;
 `;
 
+const EMERGENCY = `
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  serial INTEGER NOT NULL,
+  base_serial INTEGER NOT NULL REFERENCES revisions(serial),
+  base_digest TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  signed TEXT NOT NULL,
+  received_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS notices_serial ON notices(serial);
+`;
+
 function transaction(db, query, work) {
   db.exec(query);
   try {
@@ -60,11 +74,16 @@ export function openRepository(path, name, signer) {
   try {
     db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2500;');
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    check(version === 0 || version === 1, 'schema_mismatch', 'Unsupported station database version');
+    check(version === 0 || version === 1 || version === 2,
+      'schema_mismatch', 'Unsupported station database version');
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     transaction(db, 'BEGIN IMMEDIATE', () => {
       if (!version) {
-        db.exec(SCHEMA + 'PRAGMA user_version = 1;');
+        db.exec(BASE);
+      }
+      if (version < 2) {
+        db.exec(EMERGENCY);
+        db.exec('PRAGMA user_version = 2;');
       }
       db.prepare(`INSERT INTO station(singleton, name, signer) VALUES (1, ?, ?)
         ON CONFLICT(singleton) DO NOTHING`).run(name, signer);
@@ -96,6 +115,17 @@ export function openRepository(path, name, signer) {
 export function recordChange(q, at, operation, serial, previous, details) {
   q.run('INSERT INTO changes(at, operation, serial, prior_serial, details) VALUES (?, ?, ?, ?, ?)',
     at, operation, serial, previous, JSON.stringify(details));
+}
+
+// Notices are durable facts about issued revisions. They are kept apart from
+// the policy lifecycle so a notice cannot look like a withdrawal or an
+// activation of another partition. A notice whose target revision is missing is
+// never returned by `loadNotices`.
+export function recordNotice(q, verified, document, now) {
+  q.run(`INSERT INTO notices(at, serial, base_serial, base_digest, digest, signed, received_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`, document.issuedAt, document.serial,
+  document.baseSerial, document.baseDigest, verified.digest,
+  JSON.stringify({ document: verified.document, signature: verified.signature }), now);
 }
 
 export function changePage(q, after, limit) {

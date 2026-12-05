@@ -1,11 +1,13 @@
 import { keyFingerprint } from '../policy/document.js';
 import { decide, loadDirectory } from '../policy/lookup.js';
+import { applyEmergency } from './emergency-path.js';
 import { preview } from '../policy/preview.js';
 import { explain } from './diagnostic.js';
 import { inspectIntegrity } from './integrity.js';
 import { check, id, timestamp, integer } from '../policy/shape.js';
 import { activate, compareRevisions, describeRevision, expire, information, stage, verifiedActive, withdraw } from './lifecycle.js';
 import { createMetrics, metricsReport } from './metrics.js';
+import { currentNotices, draftNotice, listNotices, publishNotice } from './notice.js';
 import { changePage, openRepository } from './repository.js';
 
 export function createStation({ database, name, key, clock = Date.now }) {
@@ -16,6 +18,7 @@ export function createStation({ database, name, key, clock = Date.now }) {
   let compiled;
   let cachedSerial;
   let lastReading = 0;
+  let closed = false;
   try {
     const state = q.station();
     const active = verifiedActive(q, identity, state.active);
@@ -28,6 +31,15 @@ export function createStation({ database, name, key, clock = Date.now }) {
     throw error;
   }
 
+  function refresh(state) {
+    if (state.active !== cachedSerial) {
+      const active = verifiedActive(q, identity, state.active);
+      compiled = active && loadDirectory(active.document);
+      cachedSerial = state.active;
+    }
+    return state;
+  }
+
   function resolve(profile, question, transport) {
     const reading = now();
     let state = q.station();
@@ -35,17 +47,12 @@ export function createStation({ database, name, key, clock = Date.now }) {
       expire(q, identity, cachedSerial, reading);
       state = q.station();
     }
-    const advertised = state.active;
-    if (advertised !== cachedSerial) {
-      const active = verifiedActive(q, identity, advertised);
-      compiled = active && loadDirectory(active.document);
-      cachedSerial = advertised;
-      if (compiled && reading >= compiled.until) {
-        if (expire(q, identity, cachedSerial, reading)) {
-          cachedSerial = null;
-          compiled = null;
-          state = q.station();
-        }
+    refresh(state);
+    if (compiled && reading >= compiled.until) {
+      if (expire(q, identity, cachedSerial, reading)) {
+        cachedSerial = null;
+        compiled = null;
+        state = q.station();
       }
     }
     let result;
@@ -53,8 +60,9 @@ export function createStation({ database, name, key, clock = Date.now }) {
       result = { reason: 'clock-regression', rcode: 2, authoritative: false, addresses: [], ttl: 0 };
     } else {
       lastReading = reading;
-      result = decide(compiled, profile, question, reading);
-    }
+      const decision = decide(compiled, profile, question, reading);
+      const notices = currentNotices(q, identity);
+      result = applyEmergency(decision, notices, profile, question, reading, cachedSerial);    }
     counters.record({ profile, serial: cachedSerial ?? 0, transport, reason: result.reason, now: reading });
     return result;
   }
@@ -71,6 +79,12 @@ export function createStation({ database, name, key, clock = Date.now }) {
     status: () => information(q, identity, now()),
     changes: (after, limit) => changePage(q, integer(after, 0, Number.MAX_SAFE_INTEGER, 'after'),
       integer(limit, 1, 100, 'limit')),
+    notice: {
+      draft: (options) => draftNotice(q, identity, options, now()),
+      publish: (raw) => publishNotice(q, identity, raw, now()),
+      list: () => listNotices(q, identity),
+      current: () => currentNotices(q, identity),
+    },
     counters(from, through, profile = null) {
       timestamp(from, 'from');
       timestamp(through, 'through');
@@ -79,6 +93,10 @@ export function createStation({ database, name, key, clock = Date.now }) {
     },
     flush: () => counters.flush(now()),
     close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
       try {
         counters.flush(now());
       } finally {

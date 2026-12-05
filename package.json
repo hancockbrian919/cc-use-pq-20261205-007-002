@@ -9,6 +9,7 @@
     "start": "node ops/cli.js",
     "test": "node --test tests/*.test.js",
     "build": "node ops/build.js",
-    "acceptance": "node ops/acceptance.js"
+    "acceptance": "node ops/acceptance.js",
+    "emergency": "node ops/emergency-demo.js"
   }
 }
